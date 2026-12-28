@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: panpei-radar
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: THE_ODDS_API_KEY
+        sync: false
