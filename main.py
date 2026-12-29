@@ -5,7 +5,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-APP_VERSION = "0.8.2"
+APP_VERSION = "0.8.3"
 DB_PATH = os.getenv("DB_PATH", "panpei_radar.db")
 API_BASE = "https://api.the-odds-api.com/v4"
 API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
@@ -180,11 +180,78 @@ def bookmakers(sport_key: str = "soccer_epl", limit: int = Query(1000, ge=1, le=
           ORDER BY home_team,away_team,outcome_name LIMIT ?""",(sport_key,limit)).fetchall()
     return {"status":"ok","sport_key":sport_key,"count":len(rows),"quotes":[dict(x) for x in rows]}
 
+
+@app.get("/api/sync-analysis")
+def sync_analysis(sport_key: str = "soccer_epl", min_change_pct: float = 1.0, min_bookmakers: int = Query(2, ge=2, le=30), limit: int = Query(500, ge=1, le=2000)):
+    """按赛事和投注选项汇总多家公司的赔率变化方向；不是资金流判断。"""
+    with db() as c:
+        rows = c.execute("""
+          WITH ranked AS (
+            SELECT sport_key,event_id,commence_time,home_team,away_team,bookmaker_key,
+              bookmaker_title,market_key,outcome_name,price,captured_at,
+              DENSE_RANK() OVER (PARTITION BY sport_key,event_id,bookmaker_key,market_key,outcome_name ORDER BY captured_at DESC) AS rk
+            FROM odds_snapshots WHERE sport_key=?
+          ), paired AS (
+            SELECT event_id,MAX(commence_time) commence_time,MAX(home_team) home_team,MAX(away_team) away_team,
+              market_key,outcome_name,bookmaker_key,MAX(bookmaker_title) bookmaker_title,
+              MAX(CASE WHEN rk=1 THEN price END) latest_price,
+              MAX(CASE WHEN rk=2 THEN price END) previous_price
+            FROM ranked WHERE rk<=2
+            GROUP BY event_id,market_key,outcome_name,bookmaker_key
+            HAVING MAX(CASE WHEN rk=2 THEN price END) IS NOT NULL
+          )
+          SELECT * FROM paired WHERE previous_price>0
+        """, (sport_key,)).fetchall()
+    groups = {}
+    for r in rows:
+        d = dict(r)
+        pct = (d["latest_price"] - d["previous_price"]) * 100.0 / d["previous_price"]
+        if abs(pct) < min_change_pct:
+            continue
+        key = (d["event_id"], d["market_key"], d["outcome_name"])
+        g = groups.setdefault(key, {
+            "event_id": d["event_id"], "commence_time": d["commence_time"],
+            "home_team": d["home_team"], "away_team": d["away_team"],
+            "market_key": d["market_key"], "outcome_name": d["outcome_name"],
+            "up": 0, "down": 0, "unchanged": 0, "bookmakers": []
+        })
+        direction = "up" if pct > 0 else ("down" if pct < 0 else "unchanged")
+        g[direction] += 1
+        g["bookmakers"].append({"bookmaker_key":d["bookmaker_key"], "bookmaker_title":d["bookmaker_title"],
+          "previous_price":d["previous_price"], "latest_price":d["latest_price"], "change_pct":round(pct,4), "direction":direction})
+    result=[]
+    for g in groups.values():
+        n=g["up"]+g["down"]+g["unchanged"]
+        if n < min_bookmakers:
+            continue
+        moving=g["up"]+g["down"]
+        if g["up"] >= min_bookmakers and g["down"] == 0:
+            g["signal"]="多家公司同步上调"
+        elif g["down"] >= min_bookmakers and g["up"] == 0:
+            g["signal"]="多家公司同步下调"
+        elif g["up"] and g["down"]:
+            g["signal"]="公司间方向分歧"
+        else:
+            g["signal"]="变化家数不足以确认同步"
+        vals=[x["latest_price"] for x in g["bookmakers"]]
+        med=sorted(vals)[len(vals)//2]
+        for x in g["bookmakers"]:
+            x["deviation_from_median_pct"]=round((x["latest_price"]-med)*100.0/med,4) if med else None
+            x["outlier_watch"]=bool(med and abs(x["deviation_from_median_pct"])>=10)
+        g["bookmaker_count"]=n
+        g["outlier_watch_count"]=sum(1 for x in g["bookmakers"] if x["outlier_watch"])
+        g["note"]="同步方向仅为报价统计；单家公司偏离中位数≥10%仅标记为待复核，不代表错误报价或资金流。"
+        result.append(g)
+    result.sort(key=lambda x:(-(max(x["up"],x["down"])), -x["outlier_watch_count"]))
+    return {"status":"ok","sport_key":sport_key,"min_change_pct":min_change_pct,
+      "min_bookmakers":min_bookmakers,"count":len(result),"groups":result[:limit],
+      "note":"仅使用最近两次已保存快照。公司同步报价变化不等于真实投注资金流，也不是投注建议。"}
+
 @app.get("/api/usage")
 def usage():
     return {"status":"ok","note":"额度以最近一次 The Odds API 响应头为准；请查看 /api/ingest 返回的 quota 字段。"}
 
-HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.8.2</title>
+HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.8.3</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f5f9;color:#172033;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}
 .wrap{max-width:980px;margin:auto;padding:18px}.hero{background:linear-gradient(135deg,#13233f,#24558b);color:white;padding:22px;border-radius:18px}
@@ -195,7 +262,7 @@ button.primary{background:#1769c2;color:white;border:0}.stats{display:grid;grid-
 h2{font-size:17px;margin:0 0 10px}.line{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.warn{background:#fff8e8;border:1px solid #f4dfae;padding:10px;border-radius:10px;font-size:12px;color:#765000}
 @media(max-width:560px){.wrap{padding:12px}.stats{grid-template-columns:repeat(3,1fr)}.num{font-size:21px}}
 </style></head><body><div class="wrap">
-<div class="hero"><h1>盘赔雷达 0.8.2</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
+<div class="hero"><h1>盘赔雷达 0.8.3</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
 <div class="controls"><select id="sport"><option value="soccer_epl">英超</option><option value="soccer_france_ligue_one">法甲</option><option value="soccer_germany_bundesliga">德甲</option><option value="soccer_spain_la_liga">西甲</option><option value="soccer_italy_serie_a">意甲</option></select>
 <select id="threshold"><option value="0">全部变化</option><option value="0.5">变化≥0.5%</option><option value="1" selected>变化≥1%</option><option value="2">变化≥2%</option><option value="5">变化≥5%</option></select>
 <button class="primary" onclick="refresh()">刷新分析</button><a class="btn" href="/docs">接口文档</a></div></div>
@@ -204,6 +271,7 @@ h2{font-size:17px;margin:0 0 10px}.line{display:flex;justify-content:space-betwe
 <div id="summary" class="muted" style="margin-top:12px">等待读取…</div></div>
 <div class="panel"><h2>异常变化预警</h2><div id="alerts" class="muted">等待分析…</div></div>
 <div class="panel"><h2>赔率变化明细</h2><div id="list" class="muted">等待读取…</div></div>
+<div class="panel"><h2>多博彩公司同步异动</h2><div id="sync" class="muted">点击刷新分析后读取同步情况。</div></div>
 <div class="panel"><h2>博彩公司报价对比</h2><div id="books" class="muted">点击刷新分析后读取最新报价。</div></div>
 <div class="warn" style="margin-top:14px">说明：赔率变化仅代表数据商报价变化，不代表真实投注资金流。异常提示是数据筛查，不是投注建议；数据取决于已采集快照。</div>
 </div>
@@ -214,9 +282,10 @@ async function refresh(){
  const sport=$("sport").value, min=$("threshold").value;
  $("summary").textContent="正在读取已保存快照…";
  try{
-  const [m,b]=await Promise.all([
+  const [m,b,sync]=await Promise.all([
    fetch(`/api/movements?sport_key=${encodeURIComponent(sport)}&min_change_pct=${min}&limit=1000`).then(r=>r.json()),
-   fetch(`/api/bookmakers?sport_key=${encodeURIComponent(sport)}&limit=1000`).then(r=>r.json())
+   fetch(`/api/bookmakers?sport_key=${encodeURIComponent(sport)}&limit=1000`).then(r=>r.json()),
+   fetch(`/api/sync-analysis?sport_key=${encodeURIComponent(sport)}&min_change_pct=1&min_bookmakers=2&limit=500`).then(r=>r.json())
   ]);
   const rows=m.movements||[], up=rows.filter(x=>x.price_change>0).length, down=rows.filter(x=>x.price_change<0).length;
   $("total").textContent=rows.length;$("up").textContent=up;$("down").textContent=down;
@@ -224,6 +293,8 @@ async function refresh(){
   const alerts=rows.filter(x=>Math.abs(Number(x.change_pct||0))>=5);
   $("alerts").innerHTML=alerts.length?alerts.slice(0,30).map(x=>`<div class="item"><span class="tag bad">大幅变化 ${Number(x.change_pct).toFixed(2)}%</span><b> ${esc(x.home_team)} vs ${esc(x.away_team)}</b><div class="muted">${esc(x.bookmaker_title)} · ${esc(x.outcome_name)}：${x.previous_price} → ${x.latest_price}</div></div>`).join(""):"暂无达到5%的异常报价变化。";
   $("list").innerHTML=rows.length?rows.slice(0,150).map(x=>`<div class="item"><div class="line"><b>${esc(x.home_team)} vs ${esc(x.away_team)}</b><span class="tag ${x.price_change===0?'good':(x.price_change>0?'':'bad')}">${esc(x.direction)} ${Number(x.change_pct||0).toFixed(2)}%</span></div><div class="muted">${esc(x.bookmaker_title)} · ${esc(x.market_key)} · ${esc(x.outcome_name)}</div><div>${x.previous_price} → <b>${x.latest_price}</b></div></div>`).join(""):"暂无达到筛选条件的赔率变化。可切换“全部变化”查看，或等待下一次采集。";
+  const sg=sync.groups||[];
+  $("sync").innerHTML=sg.length?sg.slice(0,40).map(g=>`<div class="item"><div class="line"><b>${esc(g.home_team)} vs ${esc(g.away_team)}</b><span class="tag ${g.signal.includes('分歧')?'bad':'good'}">${esc(g.signal)}</span></div><div class="muted">${esc(g.outcome_name)} · ${g.bookmaker_count} 家 · 上调 ${g.up} / 下调 ${g.down} / 不变 ${g.unchanged}</div>${g.bookmakers.map(x=>`<div class="muted">${esc(x.bookmaker_title)}：${x.previous_price} → ${x.latest_price}（${x.change_pct>0?'+':''}${x.change_pct}%）${x.outlier_watch?' · 偏离中位数，待复核':''}</div>`).join('')}</div>`).join(""):"暂无至少两家公司达到1%变化的同步记录。";
   const quotes=b.quotes||[];
   $("books").innerHTML=quotes.length?quotes.slice(0,100).map(x=>`<div class="item"><b>${esc(x.home_team)} vs ${esc(x.away_team)}</b><div class="muted">${esc(x.outcome_name)} · ${esc(x.bookmaker_title)}</div><b>${x.price}</b></div>`).join(""):"暂无博彩公司报价数据。";
  }catch(e){$("summary").textContent="读取失败："+e;}
