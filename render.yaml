@@ -3,7 +3,12 @@ services:
     name: panpei-radar
     runtime: docker
     plan: free
+    region: oregon
     healthCheckPath: /api/health
     envVars:
       - key: THE_ODDS_API_KEY
         sync: false
+      - key: ODDS_REGIONS
+        value: uk
+      - key: ODDS_MARKETS
+        value: h2h
