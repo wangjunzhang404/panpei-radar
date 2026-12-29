@@ -6,8 +6,9 @@ from typing import Optional
 
 import requests
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 API_BASE = "https://api.the-odds-api.com/v4"
 DB_PATH = os.getenv("DATABASE_PATH", "panpei_radar.db")
 API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
@@ -88,13 +89,48 @@ def odds_request(path: str, params=None):
     }
     return data, quota
 
-@app.get("/")
+DASHBOARD_HTML = r"""
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>盘赔雷达</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172033;font-family:Arial,"Microsoft YaHei",sans-serif}
+header{background:#14243b;color:white;padding:22px 18px}header h1{margin:0;font-size:23px}header p{margin:7px 0 0;color:#cbd5e1;font-size:13px}
+main{max-width:900px;margin:16px auto;padding:0 12px}.panel,.match{background:white;border-radius:14px;padding:15px;margin-bottom:12px;box-shadow:0 2px 9px #15243b0d}
+.controls{display:flex;gap:8px;flex-wrap:wrap}select,input,button{padding:11px;border:1px solid #d8dee8;border-radius:9px;font-size:14px}
+button{background:#1768d2;color:white;border:0;font-weight:600}button.secondary{background:#e8eef7;color:#20334f}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.stat{background:#f5f8fc;border-radius:10px;padding:12px}.stat b{display:block;font-size:22px;margin-top:5px}
+small,.muted{color:#667085}.match h3{font-size:16px;margin:0 0 8px}.line{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid #edf0f4;font-size:13px}
+.up{color:#c0392b;font-weight:bold}.down{color:#16834a;font-weight:bold}.same{color:#64748b}
+.pill{display:inline-block;background:#eef4ff;color:#2456a6;border-radius:20px;padding:4px 8px;font-size:12px}
+.note{font-size:12px;line-height:1.6;color:#687386}.empty{text-align:center;padding:25px;color:#667085}
+@media(max-width:420px){.stats{grid-template-columns:repeat(3,1fr)}.stat{padding:9px}.stat b{font-size:18px}.line{font-size:12px}}
+</style></head><body><header><h1>盘赔雷达 <span style="font-size:13px;color:#a9c7f5">0.8.1</span></h1><p>足球赔率变化监控 · 中文看板</p></header>
+<main><section class="panel"><div class="controls">
+<select id="sport"><option value="soccer_epl">英超</option><option value="soccer_france_ligue_one">法甲</option><option value="soccer_germany_bundesliga">德甲</option><option value="soccer_spain_la_liga">西甲</option><option value="soccer_italy_serie_a">意甲</option></select>
+<select id="threshold"><option value="0">全部变化</option><option value="0.5">变化≥0.5%</option><option value="1" selected>变化≥1%</option><option value="2">变化≥2%</option><option value="5">变化≥5%</option></select>
+<button onclick="loadData()">刷新分析</button><button class="secondary" onclick="location.href='/docs'">接口文档</button></div>
+<p class="note">只读取已保存的快照，不会触发新的赔率采集，也不会消耗 The Odds API 赔率请求额度。</p></section>
+<section class="panel"><div class="stats"><div class="stat"><small>符合筛选</small><b id="total">—</b></div><div class="stat"><small>赔率上升</small><b id="ups">—</b></div><div class="stat"><small>赔率下降</small><b id="downs">—</b></div></div><p id="status" class="note">正在读取数据…</p></section>
+<section id="results"></section><p class="note">说明：赔率变化仅代表数据商报价变化，不代表真实投注资金流，也不能单独作为投注结论。数据取决于已采集的快照。</p></main>
+<script>
+async function loadData(){const sport=document.getElementById('sport').value,th=document.getElementById('threshold').value;
+document.getElementById('status').textContent='正在读取已保存的赔率快照…';document.getElementById('results').innerHTML='';
+try{const r=await fetch(`/api/movements?sport_key=${encodeURIComponent(sport)}&limit=1000&min_change_pct=${th}`);const d=await r.json();if(!r.ok)throw Error(d.detail||'读取失败');
+const a=d.movements||[];document.getElementById('total').textContent=a.length;document.getElementById('ups').textContent=a.filter(x=>x.price_change>0).length;document.getElementById('downs').textContent=a.filter(x=>x.price_change<0).length;
+document.getElementById('status').textContent=`${sport} · 已读取 ${a.length} 条赔率比较记录`;
+if(!a.length){document.getElementById('results').innerHTML='<div class="panel empty">暂无达到筛选条件的赔率变化。可以切换“全部变化”查看，或等待下一次采集。</div>';return;}
+const groups={};for(const x of a){const k=x.home_team+' vs '+x.away_team;(groups[k]??=[]).push(x);}
+for(const [name,rows] of Object.entries(groups)){const card=document.createElement('section');card.className='match';const h=document.createElement('h3');h.textContent=name;card.appendChild(h);
+for(const x of rows){const line=document.createElement('div');line.className='line';const left=document.createElement('span');left.textContent=`${x.bookmaker_title} · ${x.outcome_name}`;const right=document.createElement('span');right.className=x.price_change>0?'up':x.price_change<0?'down':'same';const pct=x.change_pct==null?'—':`${x.change_pct>0?'+':''}${x.change_pct}%`;right.textContent=`${x.previous_price} → ${x.latest_price} (${pct})`;line.append(left,right);card.appendChild(line);}
+document.getElementById('results').appendChild(card);}
+}catch(e){document.getElementById('status').textContent='读取失败：'+e.message;}}
+loadData();
+</script></body></html>
+"""
+
+@app.get("/", response_class=HTMLResponse)
 def home():
-    return {
-        "name": "盘赔雷达",
-        "version": APP_VERSION,
-        "message": "0.8.0 已增加赔率变化分析。接口：/api/health、/api/sports、/api/fixtures、/api/ingest、/api/odds、/api/movements、/api/usage"
-    }
+    return HTMLResponse(DASHBOARD_HTML)
 
 @app.get("/api/health")
 def health():
@@ -196,7 +232,7 @@ def saved_odds(
 @app.get("/api/movements")
 def movements(
     sport_key: Optional[str] = Query(None, description="可选，例如 soccer_france_ligue_one"),
-    limit: int = Query(200, ge=1, le=1000),
+    limit: int = Query(1000, ge=1, le=2000),
     min_change_pct: float = Query(0.0, ge=0.0, le=100.0, description="只显示变化幅度百分比不低于此值的记录")
 ):
     """
