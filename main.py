@@ -55,7 +55,50 @@ def api_get(path, params=None):
 @app.get("/", response_class=HTMLResponse)
 def home():
     return HTML
+@app.get("/api/moviodds/test")
+def moviodds_test():
+    if not MOVIODDS_API_KEY:
+        raise HTTPException(503, "未配置 MOVIODDS_API_KEY")
 
+    try:
+        r = requests.get(
+            "https://moviodds.com/odds",
+            params={"sport": "soccer"},
+            headers={
+                "X-API-Key": MOVIODDS_API_KEY,
+                "Accept-Encoding": "gzip"
+            },
+            timeout=90
+        )
+        if not r.ok:
+            raise HTTPException(r.status_code, "MoviOdds 接口请求失败")
+
+        data = r.json()
+        matches = data.get("matches", [])
+        found = []
+
+        for match in matches:
+            for q in match.get("quotes", []):
+                name = q.get("group_name", "")
+                if "Asian Handicap" in name:
+                    found.append({
+                        "比赛": f'{match.get("home")} vs {match.get("away")}',
+                        "联赛": match.get("league"),
+                        "盘口": name,
+                        "选项": q.get("label"),
+                        "盘口线": q.get("line"),
+                        "赔率": q.get("odds_dec")
+                    })
+
+        return {
+            "status": "ok",
+            "比赛数量": len(matches),
+            "亚洲让球报价数量": len(found),
+            "测试样本": found[:10]
+        }
+
+    except requests.RequestException:
+        raise HTTPException(502, "MoviOdds 网络连接失败")
 @app.get("/api/health")
 def health():
     with db() as c:
