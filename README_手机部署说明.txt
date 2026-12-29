@@ -1,45 +1,22 @@
-盘赔雷达 0.7.0｜安卓手机部署说明
+盘赔雷达 0.8.0 安卓部署说明
 
-本版本新增：
-1. /api/sports：读取 The Odds API 可用赛事列表，并筛选足球赛事。
-2. /api/fixtures：按足球 sport_key 获取当前赔率。
-3. /api/ingest：手动采集并将赔率快照写入 SQLite。
-4. /api/odds：读取已保存赔率快照。
-5. /api/usage：验证 API Key 并读取最近一次额度响应头。
-6. /api/health：显示版本、密钥是否配置、已保存记录数。
+本版本在 0.7.0 基础上增加 /api/movements 赔率变化分析接口。
 
-安全：
-- 不要把 API Key 写入 GitHub 文件。
-- 在 Render Environment 中设置 THE_ODDS_API_KEY。
-- 本版本从 x-api-key 请求头发送密钥。
-- 若此前密钥曾发在聊天中，建议在 The Odds API 后台轮换密钥。
+新增功能：
+1. 对同一赛事、博彩公司、市场和选项，比较最近两次不同采集时间的赔率。
+2. 返回上次赔率、本次赔率、变化值、变化百分比及升降方向。
+3. 支持 sport_key、limit、min_change_pct 参数筛选。
 
-安卓手机更新步骤：
-A. 下载并解压此 ZIP。
-B. 打开 GitHub 仓库 panpei-radar。
-C. 逐个替换仓库中的 main.py、requirements.txt、Dockerfile、render.yaml。
-D. README_手机部署说明.txt 可上传作说明，也可不上传。
-E. Commit changes 提交到 main 分支。
-F. Render 若未自动部署，在服务页选择 Manual Deploy > Deploy latest commit。
-G. 等待 Live 后打开：
-   https://panpei-radar.onrender.com/api/health
-   版本应为 0.7.0。
-H. 打开：
-   https://panpei-radar.onrender.com/api/sports
-   检查返回的 soccer_ 开头赛事列表。
-I. 选一个实际返回的 sport key，例如 soccer_epl（若列表中存在），在浏览器打开：
-   https://panpei-radar.onrender.com/api/fixtures?sport_key=soccer_epl
-   这会消耗赔率额度。先只测试一次。
-J. 如需保存快照，在浏览器打开：
-   https://panpei-radar.onrender.com/api/ingest?sport_key=soccer_epl
-   注意：该接口为 POST；用手机浏览器直接打开会发送 GET，不能执行。可使用 API 文档页：
-   https://panpei-radar.onrender.com/docs
-   找到 POST /api/ingest，点 Try it out，再 Execute。
+重要：
+- 至少对同一联赛成功采集两次，且两次报价有相同的赛事/公司/市场/选项，才会出现变化记录。
+- 赔率上升/下降只表示报价变化，不代表真实投注资金流。
+- 当前版本尚未加入自动定时采集、推送提醒或盘口结论。
+- 不要把 THE_ODDS_API_KEY 写入代码、GitHub 文件或前端；继续保留在 Render 环境变量中。
 
-额度与运行限制：
-- /sports 列表接口官方说明不消耗额度。
-- /odds 赔率接口会按 regions × markets 计费；本版默认 regions=uk、markets=h2h，先小范围测试。
-- Render 免费 Web Service 会休眠，不能保证全天定时采集。
-- 免费实例本地 SQLite 文件可能在重启/重新部署后丢失；正式长期保存需要持久化磁盘或外部数据库。
-- Bet365 是否覆盖由 The Odds API 实际返回的 bookmakers 决定，不作预先保证。
-- 赔率快照不是投注量或真实资金流。
+部署：
+1. 解压 ZIP。
+2. 将其中 5 个文件上传覆盖 GitHub 仓库同名文件。
+3. Commit changes。
+4. 等 Render 自动部署为 Live。
+5. 打开 /api/health，确认 version 为 0.8.0。
+6. 打开 /api/movements 查看变化。首次可能为空，需要再次采集后才有对比数据。
