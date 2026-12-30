@@ -77,7 +77,26 @@ def moviodds_test():
         matches = data.get("matches", [])
         found = []
 
+                filtered_matches = []
+
+        esports_words = (
+            "esoccer",
+            "e-soccer",
+            "efootball",
+            "e-football",
+            "esports",
+            "h2h gg",
+            "gt leagues"
+        )
+
         for match in matches:
+            league = str(match.get("league") or "").lower()
+
+            if any(word in league for word in esports_words):
+                continue
+
+            filtered_matches.append(match)
+
             for q in match.get("quotes", []):
                 name = q.get("group_name", "")
                 if "Asian Handicap" in name:
@@ -92,7 +111,7 @@ def moviodds_test():
 
         return {
             "status": "ok",
-            "比赛数量": len(matches),
+            "比赛数量": len(filtered_matches),
             "亚洲让球报价数量": len(found),
             "测试样本": found[:10]
         }
