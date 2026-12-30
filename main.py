@@ -561,7 +561,7 @@ def sportdatax_test(date: str = Query(default=None, description="比赛日期，
                 "status": "ok", "http_status": status_code,
                 "api_code": data.get("c") if isinstance(data, dict) else None,
                 "records_count": count, "response_keys": list(data.keys())[:30] if isinstance(data, dict) else [],
-                "sample": data if count == 0 else None
+                "sample_json": json.dumps(data, ensure_ascii=False)[:4000]
             }
         except HTTPException as e:
             results[source] = {"status": "error", "http_status": e.status_code, "message": str(e.detail)}
@@ -603,13 +603,13 @@ def sportdatax_ingest(date: str = Query(default=None, description="比赛日期�
 @app.get("/api/sportdatax/diagnostics")
 def sportdatax_diagnostics():
     with db() as c:
-        rows = c.execute("""SELECT source, match_date, captured_at, http_status, api_code, records_count
+        rows = c.execute("""SELECT source, match_date, captured_at, http_status, api_code, records_count, raw_json
             FROM sportdatax_raw_snapshots ORDER BY captured_at DESC LIMIT 20""").fetchall()
     return {"status": "ok", "api_key_configured": bool(SPORTDATAX_API_KEY),
-            "api_base": SPORTDATAX_API_BASE, "captures": [dict(x) for x in rows]}
+            "api_base": SPORTDATAX_API_BASE, "captures": [{**dict(x), "sample_json": (x["raw_json"] or "")[:4000]} for x in rows]}
 
 
-HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.9.0-beta1</title>
+HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.9.1-beta1</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f5f9;color:#172033;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}
 .wrap{max-width:980px;margin:auto;padding:18px}.hero{background:linear-gradient(135deg,#13233f,#24558b);color:white;padding:22px;border-radius:18px}
@@ -620,7 +620,7 @@ button.primary{background:#1769c2;color:white;border:0}.stats{display:grid;grid-
 h2{font-size:17px;margin:0 0 10px}.line{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.warn{background:#fff8e8;border:1px solid #f4dfae;padding:10px;border-radius:10px;font-size:12px;color:#765000}
 @media(max-width:560px){.wrap{padding:12px}.stats{grid-template-columns:repeat(3,1fr)}.num{font-size:21px}}
 </style></head><body><div class="wrap">
-<div class="hero"><h1>盘赔雷达 0.9.0 测试版</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
+<div class="hero"><h1>盘赔雷达 0.9.1 测试版</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
 <div class="controls"><select id="sport"><option value="soccer_epl">英超</option><option value="soccer_france_ligue_one">法甲</option><option value="soccer_germany_bundesliga">德甲</option><option value="soccer_spain_la_liga">西甲</option><option value="soccer_italy_serie_a">意甲</option></select>
 <select id="threshold"><option value="0">全部变化</option><option value="0.5">变化≥0.5%</option><option value="1" selected>变化≥1%</option><option value="2">变化≥2%</option><option value="5">变化≥5%</option></select>
 <button class="primary" onclick="refresh()">刷新分析</button><a class="btn" href="/docs">接口文档</a></div></div>
