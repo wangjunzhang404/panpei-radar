@@ -29,6 +29,19 @@ def init_db():
           price REAL NOT NULL, point REAL,
           captured_at TEXT NOT NULL
         )""")
+        c.execute("""
+        CREATE TABLE IF NOT EXISTS moviodds_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            captured_at TEXT NOT NULL,
+            league TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            market TEXT,
+            selection TEXT,
+            line TEXT,
+            odds REAL
+        )
+        """) 
         c.execute("CREATE INDEX IF NOT EXISTS idx_odds_identity ON odds_snapshots(sport_key,event_id,bookmaker_key,market_key,outcome_name,captured_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_odds_captured ON odds_snapshots(captured_at)")
 init_db()
