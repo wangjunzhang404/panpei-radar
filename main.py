@@ -131,6 +131,73 @@ def moviodds_test():
 
     except requests.RequestException:
         raise HTTPException(502, "MoviOdds 网络连接失败")
+        @app.post("/api/moviodds/ingest")
+def moviodds_ingest():
+    if not MOVIODDS_API_KEY:
+        raise HTTPException(503, "未配置 MOVIODDS_API_KEY")
+
+    try:
+        r = requests.get(
+            "https://moviodds.com/odds",
+            params={"sport": "soccer"},
+            headers={
+                "X-API-Key": MOVIODDS_API_KEY,
+                "Accept-Encoding": "gzip"
+            },
+            timeout=90
+        )
+        if not r.ok:
+            raise HTTPException(r.status_code, "MoviOdds 请求失败")
+
+        matches = r.json().get("matches", [])
+        captured = datetime.now(timezone.utc).isoformat()
+        rows = []
+
+        esports_words = (
+            "esoccer", "e-soccer", "efootball",
+            "e-football", "esports", "h2h gg", "gt leagues"
+        )
+
+        for match in matches:
+            league = str(match.get("league") or "").lower()
+            if any(word in league for word in esports_words):
+                continue
+
+            for q in match.get("quotes", []):
+                market = q.get("group_name", "")
+                odds = q.get("odds_dec")
+
+                if "Asian Handicap" not in market or odds is None:
+                    continue
+
+                rows.append((
+                    captured,
+                    match.get("league"),
+                    match.get("home"),
+                    match.get("away"),
+                    market,
+                    q.get("label"),
+                    str(q.get("line")),
+                    float(odds)
+                ))
+
+        with db() as c:
+            c.executemany("""
+                INSERT INTO moviodds_snapshots
+                (captured_at, league, home_team, away_team,
+                 market, selection, line, odds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, rows)
+
+        return {
+            "status": "ok",
+            "过滤后比赛数量": len(matches),
+            "保存报价数量": len(rows),
+            "采集时间": captured
+        }
+
+    except requests.RequestException:
+        raise HTTPException(502, "MoviOdds 网络连接失败")
 @app.get("/api/health")
 def health():
     with db() as c:
