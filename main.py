@@ -9,7 +9,7 @@ APP_VERSION = "0.8.3"
 DB_PATH = os.getenv("DB_PATH", "panpei_radar.db")
 API_BASE = "https://api.the-odds-api.com/v4"
 API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
-API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
+MOVIODDS_API_KEY = os.getenv("MOVIODDS_API_KEY", "").strip()
 app = FastAPI(title="盘赔雷达", version=APP_VERSION, description="足球赛事赔率采集、快照保存与赔率变化分析服务")
 
 def db():
