@@ -131,7 +131,7 @@ def moviodds_test():
 
     except requests.RequestException:
         raise HTTPException(502, "MoviOdds 网络连接失败")
-        @app.post("/api/moviodds/ingest")
+@app.post("/api/moviodds/ingest")
 def moviodds_ingest():
     if not MOVIODDS_API_KEY:
         raise HTTPException(503, "未配置 MOVIODDS_API_KEY")
