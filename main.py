@@ -5,7 +5,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-APP_VERSION = "0.8.3"
+APP_VERSION = "0.9.0-beta1"
 DB_PATH = os.getenv("DB_PATH", "panpei_radar.db")
 API_BASE = "https://api.the-odds-api.com/v4"
 API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
@@ -42,8 +42,20 @@ def init_db():
             odds REAL
         )
         """) 
+        # 兼容旧版数据库：只新增字段，不删除旧数据。
+        existing = {r[1] for r in c.execute("PRAGMA table_info(moviodds_snapshots)").fetchall()}
+        migrations = {
+            "match_id": "TEXT", "kickoff": "TEXT", "group_id": "TEXT",
+            "selection_id": "TEXT", "phase": "TEXT", "in_play": "INTEGER",
+            "source": "TEXT", "raw_json": "TEXT"
+        }
+        for name, typ in migrations.items():
+            if name not in existing:
+                c.execute(f"ALTER TABLE moviodds_snapshots ADD COLUMN {name} {typ}")
         c.execute("CREATE INDEX IF NOT EXISTS idx_odds_identity ON odds_snapshots(sport_key,event_id,bookmaker_key,market_key,outcome_name,captured_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_odds_captured ON odds_snapshots(captured_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_movio_match ON moviodds_snapshots(match_id,captured_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_movio_fixture ON moviodds_snapshots(league,home_team,away_team,captured_at)")
 init_db()
 
 def api_get(path, params=None):
@@ -152,6 +164,7 @@ def moviodds_ingest():
         matches = r.json().get("matches", [])
         captured = datetime.now(timezone.utc).isoformat()
         rows = []
+        filtered_matches = []
 
         esports_words = (
             "esoccer", "e-soccer", "efootball",
@@ -162,6 +175,7 @@ def moviodds_ingest():
             league = str(match.get("league") or "").lower()
             if any(word in league for word in esports_words):
                 continue
+            filtered_matches.append(match)
 
             for q in match.get("quotes", []):
                 market = q.get("group_name", "")
@@ -171,29 +185,32 @@ def moviodds_ingest():
                     continue
 
                 rows.append((
-                    captured,
-                    match.get("league"),
-                    match.get("home"),
-                    match.get("away"),
-                    market,
-                    q.get("label"),
-                    str(q.get("line")),
-                    float(odds)
+                    captured, match.get("league"), match.get("home"), match.get("away"),
+                    market, q.get("label"), str(q.get("line")), float(odds),
+                    str(match.get("id") or match.get("match_id") or "") or None,
+                    match.get("kickoff") or match.get("start_time") or match.get("commence_time"),
+                    str(q.get("group_id") or q.get("groupId") or "") or None,
+                    str(q.get("selection_id") or q.get("selectionId") or "") or None,
+                    str(q.get("period") or q.get("phase") or "pre_match"),
+                    1 if match.get("in_play") or match.get("is_live") else 0,
+                    "MoviOdds / Bet365 feed", json.dumps({"match": match, "quote": q}, ensure_ascii=False)
                 ))
 
         with db() as c:
             c.executemany("""
                 INSERT INTO moviodds_snapshots
-                (captured_at, league, home_team, away_team,
-                 market, selection, line, odds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (captured_at, league, home_team, away_team, market, selection, line, odds,
+                 match_id, kickoff, group_id, selection_id, phase, in_play, source, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, rows)
 
         return {
             "status": "ok",
-            "过滤后比赛数量": len(matches),
+            "过滤后比赛数量": len(filtered_matches),
+            "原始比赛数量": len(matches),
             "保存报价数量": len(rows),
-            "采集时间": captured
+            "采集时间": captured,
+            "数据源": "MoviOdds（其文档声明为 Bet365 足球赔率源；非 Bet365 官方接口）"
         }
 
     except requests.RequestException:
@@ -203,9 +220,13 @@ def health():
     with db() as c:
         n = c.execute("SELECT COUNT(*) FROM odds_snapshots").fetchone()[0]
         captures = c.execute("SELECT COUNT(DISTINCT captured_at) FROM odds_snapshots").fetchone()[0]
+        mn = c.execute("SELECT COUNT(*) FROM moviodds_snapshots").fetchone()[0]
+        mc = c.execute("SELECT COUNT(DISTINCT captured_at) FROM moviodds_snapshots").fetchone()[0]
     return {"status":"ok","version":APP_VERSION,"api_key_configured":bool(API_KEY),
+            "moviodds_key_configured":bool(MOVIODDS_API_KEY),
             "mode":"ready-for-live-ingestion" if API_KEY else "demo/no-key",
             "stored_odds_rows":n,"distinct_capture_times":captures,
+            "moviodds_rows":mn,"moviodds_capture_times":mc,
             "server_time":datetime.now(timezone.utc).isoformat()}
 
 @app.get("/api/sports")
@@ -393,7 +414,88 @@ def sync_analysis(sport_key: str = "soccer_epl", min_change_pct: float = 1.0, mi
 def usage():
     return {"status":"ok","note":"额度以最近一次 The Odds API 响应头为准；请查看 /api/ingest 返回的 quota 字段。"}
 
-HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.8.3</title>
+
+@app.get("/api/sources")
+def data_sources():
+    """公开显示各盘实际接入状态，未验证的数据源不会伪装成已接入。"""
+    with db() as c:
+        movio_rows = c.execute("SELECT COUNT(*) FROM moviodds_snapshots").fetchone()[0]
+        movio_caps = c.execute("SELECT COUNT(DISTINCT captured_at) FROM moviodds_snapshots").fetchone()[0]
+        odds_rows = c.execute("SELECT COUNT(*) FROM odds_snapshots").fetchone()[0]
+        odds_caps = c.execute("SELECT COUNT(DISTINCT captured_at) FROM odds_snapshots").fetchone()[0]
+    return {
+        "status": "ok", "version": APP_VERSION,
+        "一盘_竞彩": {"status": "not_connected", "source": "尚无经过服务器端验证的稳定数据接口", "rows": 0,
+                    "note": "不会用普通博彩公司赔率冒充竞彩官方赔率。"},
+        "二盘_亚洲让球": {"status": "connected" if movio_rows else "no_data", "provider": "MoviOdds",
+                      "claimed_feed": "Bet365 足球赔率源（第三方数据商，非 Bet365 官方接口）",
+                      "rows": movio_rows, "capture_times": movio_caps},
+        "三盘_北单SP": {"status": "not_connected", "source": "500彩票网页面可人工查看，尚未验证稳定授权API", "rows": 0,
+                      "note": "即时SP与开奖SP必须分开，当前不自动采集。"},
+        "odds_api_reference": {"status": "connected" if odds_rows else "no_data", "provider": "The Odds API",
+                               "rows": odds_rows, "capture_times": odds_caps,
+                               "note": "普通博彩公司赔率，仅作辅助市场报价，不等同竞彩或北单。"}
+    }
+
+@app.get("/api/moviodds/diagnostics")
+def moviodds_diagnostics(limit: int = Query(10, ge=1, le=100)):
+    with db() as c:
+        total = c.execute("SELECT COUNT(*) FROM moviodds_snapshots").fetchone()[0]
+        caps = c.execute("SELECT captured_at, COUNT(*) AS quotes FROM moviodds_snapshots GROUP BY captured_at ORDER BY captured_at DESC LIMIT ?", (limit,)).fetchall()
+        ids = c.execute("SELECT COUNT(*) FROM moviodds_snapshots WHERE match_id IS NOT NULL").fetchone()[0]
+        kickoffs = c.execute("SELECT COUNT(*) FROM moviodds_snapshots WHERE kickoff IS NOT NULL").fetchone()[0]
+    return {"status":"ok", "total_quotes":total, "quotes_with_match_id":ids,
+            "quotes_with_kickoff":kickoffs, "capture_count":len(caps), "captures":[dict(x) for x in caps],
+            "note":"至少两次独立采集后才可比较变化；缺少赛事ID时会降级使用联赛和主客队匹配，可能受队名变体影响。"}
+
+@app.get("/api/moviodds/movements")
+def moviodds_movements(min_change_pct: float = 0.0, limit: int = Query(500, ge=1, le=3000)):
+    """比较MoviOdds同一赛事、盘口选项的最近两次快照。"""
+    with db() as c:
+        rows = c.execute("""
+          WITH ranked AS (
+            SELECT *, DENSE_RANK() OVER (
+              PARTITION BY COALESCE(match_id, lower(COALESCE(league,''))||'|'||lower(COALESCE(home_team,''))||'|'||lower(COALESCE(away_team,''))),
+                market, selection, line, COALESCE(phase,'pre_match')
+              ORDER BY captured_at DESC) AS rk
+            FROM moviodds_snapshots
+          ), paired AS (
+            SELECT MAX(league) league, MAX(home_team) home_team, MAX(away_team) away_team,
+              MAX(match_id) match_id, market, selection, line, MAX(phase) phase,
+              MAX(CASE WHEN rk=1 THEN captured_at END) latest_captured_at,
+              MAX(CASE WHEN rk=2 THEN captured_at END) previous_captured_at,
+              MAX(CASE WHEN rk=1 THEN odds END) latest_odds,
+              MAX(CASE WHEN rk=2 THEN odds END) previous_odds
+            FROM ranked WHERE rk<=2
+            GROUP BY COALESCE(match_id, lower(COALESCE(league,''))||'|'||lower(COALESCE(home_team,''))||'|'||lower(COALESCE(away_team,''))), market, selection, line, COALESCE(phase,'pre_match')
+            HAVING MAX(CASE WHEN rk=2 THEN odds END) IS NOT NULL
+          )
+          SELECT *, ROUND((latest_odds-previous_odds)*100.0/previous_odds, 4) change_pct
+          FROM paired WHERE previous_odds>0 ORDER BY ABS((latest_odds-previous_odds)*100.0/previous_odds) DESC LIMIT ?
+        """, (limit,)).fetchall()
+    result=[]
+    for row in rows:
+        d=dict(row)
+        if abs(d["change_pct"] or 0) < min_change_pct: continue
+        d["direction"] = "赔率上调" if d["change_pct"]>0 else ("赔率下调" if d["change_pct"]<0 else "不变")
+        result.append(d)
+    return {"status":"ok", "count":len(result), "movements":result,
+            "note":"仅为Bet365来源报价的快照变化，不代表资金流、诱盘或赛果方向。"}
+
+@app.get("/api/triad/status")
+def triad_status():
+    """三盘完整性闸门：缺少任何必要来源时，不生成三盘结论。"""
+    sources = data_sources()
+    ready = (sources["一盘_竞彩"]["status"] == "connected" and
+             sources["二盘_亚洲让球"]["status"] == "connected" and
+             sources["三盘_北单SP"]["status"] == "connected")
+    return {"status":"ok", "triad_ready":ready,
+            "available_legs":[k for k,v in sources.items() if isinstance(v,dict) and v.get("status")=="connected"],
+            "missing_legs":[k for k in ("一盘_竞彩","二盘_亚洲让球","三盘_北单SP") if sources[k]["status"]!="connected"],
+            "analysis":"可进行二盘赔率变化监控" if not ready else "三盘数据齐全，可进入三盘分析",
+            "warning":"三盘未齐全时禁止输出完整三盘判断；数据源来源和时间必须逐场核验。"}
+
+HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.9.0-beta1</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f5f9;color:#172033;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif}
 .wrap{max-width:980px;margin:auto;padding:18px}.hero{background:linear-gradient(135deg,#13233f,#24558b);color:white;padding:22px;border-radius:18px}
@@ -404,13 +506,14 @@ button.primary{background:#1769c2;color:white;border:0}.stats{display:grid;grid-
 h2{font-size:17px;margin:0 0 10px}.line{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}.warn{background:#fff8e8;border:1px solid #f4dfae;padding:10px;border-radius:10px;font-size:12px;color:#765000}
 @media(max-width:560px){.wrap{padding:12px}.stats{grid-template-columns:repeat(3,1fr)}.num{font-size:21px}}
 </style></head><body><div class="wrap">
-<div class="hero"><h1>盘赔雷达 0.8.3</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
+<div class="hero"><h1>盘赔雷达 0.9.0 测试版</h1><div class="sub">足球赔率变化监控 · 中文看板</div>
 <div class="controls"><select id="sport"><option value="soccer_epl">英超</option><option value="soccer_france_ligue_one">法甲</option><option value="soccer_germany_bundesliga">德甲</option><option value="soccer_spain_la_liga">西甲</option><option value="soccer_italy_serie_a">意甲</option></select>
 <select id="threshold"><option value="0">全部变化</option><option value="0.5">变化≥0.5%</option><option value="1" selected>变化≥1%</option><option value="2">变化≥2%</option><option value="5">变化≥5%</option></select>
 <button class="primary" onclick="refresh()">刷新分析</button><a class="btn" href="/docs">接口文档</a></div></div>
 <div class="panel"><div class="muted">只读取已保存快照，不会触发新的赔率采集。</div><div class="stats" style="margin-top:12px">
 <div class="stat"><div class="num" id="total">-</div><div class="muted">符合筛选</div></div><div class="stat"><div class="num" id="up">-</div><div class="muted">赔率上升</div></div><div class="stat"><div class="num" id="down">-</div><div class="muted">赔率下降</div></div></div>
 <div id="summary" class="muted" style="margin-top:12px">等待读取…</div></div>
+<div class="panel"><h2>三盘数据接入状态</h2><div id="sources" class="muted">正在检查数据源…</div><div id="triad" class="muted" style="margin-top:8px"></div></div>
 <div class="panel"><h2>异常变化预警</h2><div id="alerts" class="muted">等待分析…</div></div>
 <div class="panel"><h2>赔率变化明细</h2><div id="list" class="muted">等待读取…</div></div>
 <div class="panel"><h2>多博彩公司同步异动</h2><div id="sync" class="muted">点击刷新分析后读取同步情况。</div></div>
@@ -424,11 +527,15 @@ async function refresh(){
  const sport=$("sport").value, min=$("threshold").value;
  $("summary").textContent="正在读取已保存快照…";
  try{
-  const [m,b,sync]=await Promise.all([
+  const [m,b,sync,src,triad]=await Promise.all([
    fetch(`/api/movements?sport_key=${encodeURIComponent(sport)}&min_change_pct=${min}&limit=1000`).then(r=>r.json()),
    fetch(`/api/bookmakers?sport_key=${encodeURIComponent(sport)}&limit=1000`).then(r=>r.json()),
-   fetch(`/api/sync-analysis?sport_key=${encodeURIComponent(sport)}&min_change_pct=1&min_bookmakers=2&limit=500`).then(r=>r.json())
+   fetch(`/api/sync-analysis?sport_key=${encodeURIComponent(sport)}&min_change_pct=1&min_bookmakers=2&limit=500`).then(r=>r.json()),
+   fetch('/api/sources').then(r=>r.json()), fetch('/api/triad/status').then(r=>r.json())
   ]);
+  const sourceNames=[['一盘·竞彩','一盘_竞彩'],['二盘·亚洲让球','二盘_亚洲让球'],['三盘·北单SP','三盘_北单SP'],['辅助·普通赔率','odds_api_reference']];
+  $('sources').innerHTML=sourceNames.map(([label,key])=>{const x=src[key]||{};const ok=x.status==='connected';return `<div class="item"><b>${label}</b>：<span class="tag ${ok?'good':'bad'}">${ok?'已接入':'未完整接入'}</span><div class="muted">${esc(x.provider||x.source||'')} · 记录 ${x.rows??0} 条 · 快照 ${x.capture_times??0} 次</div></div>`}).join('');
+  $('triad').innerHTML=triad.triad_ready?'<span class="tag good">三盘数据齐全</span> 可进入分析':'<span class="tag bad">暂不能输出完整三盘结论</span> 缺少：'+(triad.missing_legs||[]).join('、');
   const rows=m.movements||[], up=rows.filter(x=>x.price_change>0).length, down=rows.filter(x=>x.price_change<0).length;
   $("total").textContent=rows.length;$("up").textContent=up;$("down").textContent=down;
   $("summary").textContent=`${sport} · 已读取 ${rows.length} 条赔率比较记录`;
