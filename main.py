@@ -77,7 +77,7 @@ def moviodds_test():
         matches = data.get("matches", [])
         found = []
 
-                filtered_matches = []
+        filtered_matches = []
 
         esports_words = (
             "esoccer",
