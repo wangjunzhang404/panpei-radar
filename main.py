@@ -5,11 +5,13 @@ import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-APP_VERSION = "0.9.0-beta1"
+APP_VERSION = "0.9.1-beta1"
 DB_PATH = os.getenv("DB_PATH", "panpei_radar.db")
 API_BASE = "https://api.the-odds-api.com/v4"
 API_KEY = os.getenv("THE_ODDS_API_KEY", "").strip()
 MOVIODDS_API_KEY = os.getenv("MOVIODDS_API_KEY", "").strip()
+SPORTDATAX_API_KEY = os.getenv("SPORTDATAX_API_KEY", "").strip()
+SPORTDATAX_API_BASE = os.getenv("SPORTDATAX_API_BASE", "https://www.sportdatax.com").strip().rstrip("/")
 app = FastAPI(title="盘赔雷达", version=APP_VERSION, description="足球赛事赔率采集、快照保存与赔率变化分析服务")
 
 def db():
@@ -57,6 +59,14 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_movio_match ON moviodds_snapshots(match_id,captured_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_movio_fixture ON moviodds_snapshots(league,home_team,away_team,captured_at)")
 init_db()
+with db() as c:
+    c.execute("""CREATE TABLE IF NOT EXISTS sportdatax_raw_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL, endpoint TEXT NOT NULL, match_date TEXT,
+        captured_at TEXT NOT NULL, http_status INTEGER, api_code TEXT,
+        records_count INTEGER, raw_json TEXT NOT NULL
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_sportdatax_source_date ON sportdatax_raw_snapshots(source,match_date,captured_at)")
 
 def api_get(path, params=None):
     if not API_KEY:
@@ -224,6 +234,7 @@ def health():
         mc = c.execute("SELECT COUNT(DISTINCT captured_at) FROM moviodds_snapshots").fetchone()[0]
     return {"status":"ok","version":APP_VERSION,"api_key_configured":bool(API_KEY),
             "moviodds_key_configured":bool(MOVIODDS_API_KEY),
+            "sportdatax_key_configured":bool(SPORTDATAX_API_KEY),
             "mode":"ready-for-live-ingestion" if API_KEY else "demo/no-key",
             "stored_odds_rows":n,"distinct_capture_times":captures,
             "moviodds_rows":mn,"moviodds_capture_times":mc,
@@ -494,6 +505,109 @@ def triad_status():
             "missing_legs":[k for k in ("一盘_竞彩","二盘_亚洲让球","三盘_北单SP") if sources[k]["status"]!="connected"],
             "analysis":"可进行二盘赔率变化监控" if not ready else "三盘数据齐全，可进入三盘分析",
             "warning":"三盘未齐全时禁止输出完整三盘判断；数据源来源和时间必须逐场核验。"}
+
+
+def sportdatax_request(method, path, params=None, payload=None):
+    if not SPORTDATAX_API_KEY:
+        raise HTTPException(503, "未配置 SPORTDATAX_API_KEY")
+    url = SPORTDATAX_API_BASE + path
+    try:
+        r = requests.request(
+            method, url, params=params,
+            json=payload if method.upper() == "POST" else None,
+            headers={"Authorization": SPORTDATAX_API_KEY, "Accept": "application/json"},
+            timeout=35
+        )
+    except requests.RequestException as e:
+        raise HTTPException(502, f"SportDataX 网络请求失败: {str(e)[:300]}")
+    if not r.ok:
+        raise HTTPException(r.status_code, f"SportDataX HTTP {r.status_code}: {r.text[:500]}")
+    try:
+        data = r.json()
+    except ValueError:
+        raise HTTPException(502, "SportDataX 返回内容不是有效 JSON")
+    if isinstance(data, dict) and data.get("c") not in (None, 200, "200"):
+        raise HTTPException(502, f"SportDataX API 错误 c={data.get('c')}: {str(data.get('m',''))[:300]}")
+    return data, r.status_code
+
+def sportdatax_count_records(data):
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        for key in ("d", "data", "matches", "records", "items", "list"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return len(value)
+            if isinstance(value, dict):
+                n = sportdatax_count_records(value)
+                if n:
+                    return n
+        return 0
+    return 0
+
+@app.get("/api/sportdatax/test")
+def sportdatax_test(date: str = Query(default=None, description="比赛日期，YYYY-MM-DD")):
+    """验证官方竞彩和北单赛程接口；只返回诊断摘要，不暴露API Key。"""
+    match_date = date or datetime.now(timezone.utc).date().isoformat()
+    results = {}
+    for source, path in (
+        ("北单", "/biz/fb/v1/odds/bjlot/matches"),
+        ("竞彩", "/biz/fb/v1/odds/sporttery/matches")
+    ):
+        try:
+            data, status_code = sportdatax_request("GET", path, {"date": match_date})
+            count = sportdatax_count_records(data)
+            results[source] = {
+                "status": "ok", "http_status": status_code,
+                "api_code": data.get("c") if isinstance(data, dict) else None,
+                "records_count": count, "response_keys": list(data.keys())[:30] if isinstance(data, dict) else [],
+                "sample": data if count == 0 else None
+            }
+        except HTTPException as e:
+            results[source] = {"status": "error", "http_status": e.status_code, "message": str(e.detail)}
+    return {
+        "status": "ok" if any(x.get("status") == "ok" for x in results.values()) else "error",
+        "provider": "SportDataX", "api_base": SPORTDATAX_API_BASE,
+        "api_key_configured": bool(SPORTDATAX_API_KEY), "date": match_date,
+        "results": results,
+        "note": "接口返回原始结构需进一步核对；本测试不会将普通赔率冒充竞彩或北单。"
+    }
+
+@app.post("/api/sportdatax/ingest")
+def sportdatax_ingest(date: str = Query(default=None, description="比赛日期，YYYY-MM-DD")):
+    """采集并留存SportDataX竞彩/北单原始赛程响应，便于按真实字段结构完成赔率解析。"""
+    match_date = date or datetime.now(timezone.utc).date().isoformat()
+    captured = datetime.now(timezone.utc).isoformat()
+    output = {}
+    with db() as c:
+        for source, path in (
+            ("bjlot", "/biz/fb/v1/odds/bjlot/matches"),
+            ("sporttery", "/biz/fb/v1/odds/sporttery/matches")
+        ):
+            try:
+                data, status_code = sportdatax_request("GET", path, {"date": match_date})
+                count = sportdatax_count_records(data)
+                api_code = str(data.get("c")) if isinstance(data, dict) and data.get("c") is not None else None
+                c.execute("""INSERT INTO sportdatax_raw_snapshots
+                    (source, endpoint, match_date, captured_at, http_status, api_code, records_count, raw_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (source, path, match_date, captured, status_code, api_code, count,
+                     json.dumps(data, ensure_ascii=False)))
+                output[source] = {"status": "ok", "records_count": count, "http_status": status_code}
+            except HTTPException as e:
+                output[source] = {"status": "error", "http_status": e.status_code, "message": str(e.detail)}
+    return {"status": "ok" if any(x.get("status") == "ok" for x in output.values()) else "error",
+            "date": match_date, "captured_at": captured, "sources": output,
+            "note": "已保存成功接口的原始JSON；在确认官方字段和批量赔率请求体前，不虚构赔率数据。"}
+
+@app.get("/api/sportdatax/diagnostics")
+def sportdatax_diagnostics():
+    with db() as c:
+        rows = c.execute("""SELECT source, match_date, captured_at, http_status, api_code, records_count
+            FROM sportdatax_raw_snapshots ORDER BY captured_at DESC LIMIT 20""").fetchall()
+    return {"status": "ok", "api_key_configured": bool(SPORTDATAX_API_KEY),
+            "api_base": SPORTDATAX_API_BASE, "captures": [dict(x) for x in rows]}
+
 
 HTML = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>盘赔雷达 0.9.0-beta1</title>
 <style>
